@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "funding-case-worker": {
+      "command": "java",
+      "args": ["-jar", "/ABSOLUTE/PATH/funding-mcp/target/funding-mcp.jar"],
+      "env": {
+        "FUNDING_STAFF_ID": "cb-cw-1",
+        "FUNDING_DB_PATH": "/ABSOLUTE/PATH/funding-mcp/data/funding.db"
+      }
+    },
+    "funding-program-manager": {
+      "command": "java",
+      "args": ["-jar", "/ABSOLUTE/PATH/funding-mcp/target/funding-mcp.jar"],
+      "env": {
+        "FUNDING_STAFF_ID": "cb-pm-1",
+        "FUNDING_DB_PATH": "/ABSOLUTE/PATH/funding-mcp/data/funding.db"
+      }
+    },
+    "funding-finance": {
+      "command": "java",
+      "args": ["-jar", "/ABSOLUTE/PATH/funding-mcp/target/funding-mcp.jar"],
+      "env": {
+        "FUNDING_STAFF_ID": "cb-fin-1",
+        "FUNDING_DB_PATH": "/ABSOLUTE/PATH/funding-mcp/data/funding.db"
+      }
+    }
+  }
+}
