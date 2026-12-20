@@ -1,7 +1,7 @@
 # Emergency Assistance Funding MCP Server — Specification
 
-**Version 1.0 (initial, saved before any implementation code).** Later changes are recorded in §11.
-Stack decision: Java 21, Maven, official MCP Java SDK (stdio), SQLite (JDBC), JUnit 5. Exact versions are pinned in `pom.xml`.
+**Version 1.1.** v1.0 was saved before any implementation code (git commit `31bbed7`); changes made during implementation are listed in §11 with reasons.
+Stack decision: Java 21, Maven, official MCP Java SDK 2.2.1 (stdio), SQLite (sqlite-jdbc), JUnit 5. Exact versions are pinned in `pom.xml`.
 
 ---
 
@@ -67,12 +67,12 @@ UI; real banking; OAuth implementation; hosting; custom agent/LLM integration; M
 | ID | Assumption |
 |---|---|
 | A-1 | Each staff member has exactly one role and one nonprofit. |
-| A-2 | `purpose` is single-line free text, 1–500 chars after trimming. `note` is optional, ≤500 chars, same character rules. |
+| A-2 | `purpose` is single-line free text, 1–500 characters (Unicode code points) after trimming. `note` is optional, ≤500 chars, same character rules; a blank note is stored as absent. Rejected characters: control characters (Unicode Cc, including tab/newline) and U+2028/U+2029. |
 | A-3 | No funds check at creation (money is only reserved on approval). A request larger than the fund's whole allocation can be created but can never be approved. |
 | A-4 | Max amount per request 9,999,999.99; amount strings have 1–7 integer digits and 0–2 decimals. |
 | A-5 | The fund is chosen at creation and cannot change. A request draws on one fund only. |
 | A-6 | All read tools show all records of the nonprofit, not only the caller's own (per exercise). |
-| A-7 | Timestamps are server UTC (ISO-8601); IDs are server-generated; fixture IDs are fixed strings. |
+| A-7 | Timestamps are server UTC, fixed-width ISO-8601 with milliseconds (`2026-12-20T08:47:15.239Z`) so text order equals time order; IDs are server-generated (`req_…`, `pay_…`); fixture IDs are fixed strings. |
 | A-8 | Allocations are fixed for the exercise. |
 
 ---
@@ -95,9 +95,11 @@ UI; real banking; OAuth implementation; hosting; custom agent/LLM integration; M
 
 **Worked example** (fund $10,000.00): create $300 → 10,000 / 0 / 0 / 10,000 (allocation/committed/paid/available). Approve → committed 300, available 9,700. Pay → committed 0, paid 300, available 9,700.
 
-**Validation.** `amount`: JSON string only, `^\d{1,7}(\.\d{1,2})?$`, value > 0 (rejects `0`, `-5`, `10.001`, `1e3`, `$5`, `1,000`, JSON numbers). IDs: `^[A-Za-z0-9_-]{1,64}$`. `paymentReference`: `^[A-Za-z0-9._:-]{1,64}$`. `limit` 1–200 (default 50), `offset` ≥ 0. Text fields: no control characters.
+**Validation.** `amount`: JSON string only, `^\d{1,7}(\.\d{1,2})?$`, value > 0 (rejects `0`, `-5`, `10.001`, `1e3`, `$5`, `1,000`, JSON numbers). IDs: `^[A-Za-z0-9_-]{1,64}$`. `paymentReference`: `^[A-Za-z0-9._:-]{1,64}$`. `limit` 1–200 (default 50), `offset` ≥ 0, both JSON integers. `list_participants.query` ≤100 chars, case-insensitive substring of name or id. Text fields: see A-2. Unknown argument names and wrong JSON types are `VALIDATION_ERROR`.
 
-**Order of checks** (first failure wins): authenticate → role → argument validation → scoped lookup (`NOT_FOUND`) → state (`INVALID_STATE`) → funds (`INSUFFICIENT_FUNDS`). State and funds checks are repeated inside the write transaction.
+**Order of checks** (first failure wins): authenticate → role → argument validation → scoped lookup (`NOT_FOUND`) → state (`INVALID_STATE`) → funds (`INSUFFICIENT_FUNDS`). Lookup, state and funds checks are all performed inside the write transaction (there is no separate pre-transaction check).
+
+**Payment retries.** `paymentReference` is an idempotency key scoped to one request (it is not required to be unique across requests). Concurrent retries with the same reference all succeed; exactly one has `replayed=false`.
 
 **Concurrency (BR-4).** Every write runs in `BEGIN IMMEDIATE` (SQLite takes the single write lock up front, so competing approvals serialize, across threads and processes). Inside it, the service re-reads the request and uses compare-and-set updates: `UPDATE request SET status='APPROVED' … WHERE id=? AND status='PENDING'` (must touch 1 row) and `UPDATE fund SET committed_cents=committed_cents+? WHERE id=? AND allocation_cents-committed_cents-paid_cents >= ?` (must touch 1 row). A DB `CHECK (committed_cents+paid_cents <= allocation_cents)` is the last line of defence. Lock waits use `busy_timeout`; a lock timeout is `INTERNAL`, never a partial write.
 
@@ -111,9 +113,9 @@ nonprofit 1──* participant      (id, nonprofit_id, display_name)
 nonprofit 1──* fund             (id, nonprofit_id, name, allocation_cents, committed_cents, paid_cents)
 nonprofit 1──* assistance_request (id, nonprofit_id, participant_id, fund_id, purpose, amount_cents,
                                    status, created_by, created_at, decided_by, decided_at, decision_note)
-assistance_request 1──0..1 payment (id, request_id UNIQUE, payment_reference, amount_cents, paid_by, paid_at)
+assistance_request 1──0..1 payment (id, nonprofit_id, request_id UNIQUE, payment_reference, amount_cents, paid_by, paid_at)
 ```
-- **Ownership:** every row carries `nonprofit_id`. `assistance_request` references participant and fund through *composite* foreign keys `(participant_id, nonprofit_id)` / `(fund_id, nonprofit_id)`, so the database itself rejects a cross-nonprofit request.
+- **Ownership:** every row carries `nonprofit_id`. `assistance_request` references participant and fund through *composite* foreign keys `(participant_id, nonprofit_id)` / `(fund_id, nonprofit_id)`, so the database itself rejects a cross-nonprofit request. The same applies to `created_by`/`decided_by` (→ staff) and to `payment (request_id, nonprofit_id)` / `paid_by`.
 - **Money:** `INTEGER` cents (64-bit). Input strings are parsed with `BigDecimal` and rejected if more than two decimals (never rounded); output is formatted back to 2-dp strings. API money values are strings in both directions.
 - **Constraints:** `amount_cents > 0`, `allocation_cents > 0`, `committed_cents ≥ 0`, `paid_cents ≥ 0`, `committed+paid ≤ allocation`, status/role enums via `CHECK`, `payment.request_id UNIQUE`.
 
@@ -138,6 +140,8 @@ All inputs are objects with `additionalProperties:false`. Money fields are strin
 
 Read tools set `readOnlyHint=true`. Full JSON Schemas are defined in code and asserted by `ToolContractTest`.
 
+**Validation location.** The SDK's built-in input-schema validation is switched off (`validateToolInputs(false)`) because it runs before the handler: it would report bad arguments ahead of `UNAUTHENTICATED`/`FORBIDDEN` and in a different error format. The server validates arguments itself, matching the published schemas (`ToolContractTest` checks they agree). The SDK still validates successful outputs against the output schemas. Successful results carry `structuredContent` plus the same JSON as one text item.
+
 **Errors.** A failed call returns an MCP tool result with `isError:true` and one text content item holding JSON `{"error":{"code","message"}}` (no `structuredContent`, so output-schema validation only applies to successes). `INVALID_STATE` and `INSUFFICIENT_FUNDS` also include `details` (`currentStatus`; `available`, `requested`).
 
 | Code | When |
@@ -161,8 +165,8 @@ Read tools set `readOnlyHint=true`. Full JSON Schemas are defined in code and as
 | approve_request / reject_request | ✘ | ✔ | ✘ |
 | record_payment | ✘ | ✘ | ✔ |
 
-- **Identity (stdio):** the launcher (MCP client config) sets `FUNDING_STAFF_ID`. The server looks it up in `staff` on every call (so deactivation is immediate) and derives `{staffId, role, nonprofitId}`. Nothing in tool arguments, prompts or stored text feeds this.
-- **Enforcement:** an `Authorizer` maps tool → required role and runs before argument handling. Repository methods all take the caller's `nonprofitId` as a required parameter; no unscoped finder exists, so forgetting scoping is a compile error, not a runtime omission.
+- **Identity (stdio):** the launcher (MCP client config) sets `FUNDING_STAFF_ID` (an empty value counts as missing; ids are case-sensitive). The server looks it up in `staff` on every call (so deactivation is immediate) and derives `{staffId, role, nonprofitId}`. Nothing in tool arguments, prompts or stored text feeds this.
+- **Enforcement:** an `Authorizer` maps tool → required role and runs before argument handling. Repository methods all take the caller's `nonprofitId` as a required parameter; no unscoped finder exists, so forgetting scoping is a compile error, not a runtime omission. The only unscoped lookup is resolving the configured staff id itself. The service re-checks the role (defence in depth).
 - **Seam:** `IdentityProvider` is an interface (`EnvIdentityProvider` now; a token-based one in production, §8).
 
 ---
@@ -190,8 +194,9 @@ Seed: Community Bridge (`np_cb`) fund `cb-fund-housing` $10,000.00, `cb-fund-uti
 | AC-15 | 20 concurrent approvals of 20 different $100 requests on a $1,000 fund | exactly 10 succeed, 10 `INSUFFICIENT_FUNDS`; committed 1,000.00, available 0.00 | BR-4 |
 | AC-16 | 10 concurrent approvals of the **same** request | exactly 1 success, 9 `INVALID_STATE`; committed = amount once | BR-4 BR-8 |
 | AC-17 | 10 concurrent payments of one request with distinct refs | exactly 1 success, 9 `INVALID_STATE`; paid = amount once | BR-5 |
+| AC-17b | 10 concurrent payments of one request with the **same** ref | all 10 succeed, one payment row, paid = amount once | BR-5 BR-8 |
 | AC-18 | after any scenario, recompute from requests | BR-9 invariants hold | BR-9 |
-| AC-19 | restart server / re-run reset | data persists across restart; reset restores seed exactly | NFR-1,2 |
+| AC-19 | restart server / re-run reset; start without reset | data persists across restart; reset restores seed exactly; `serve` on an uninitialised DB exits non-zero, writes nothing to stdout and creates no data | NFR-1,2 |
 | AC-20 | MCP stdio session | `tools/list` shows the 10 tools with schemas; every stdout line is JSON-RPC; logs only on stderr | NFR-3,5 SEC-5 |
 
 ---
@@ -235,11 +240,20 @@ The code seam is `IdentityProvider`; the service layer already receives only a r
 7. Are all staff allowed to see every request in their nonprofit, including sensitive purposes? [Yes (A-6).]
 8. Retention/PII rules for `purpose` text? [None; synthetic data only.]
 9. Fund periods (fiscal year) and allocation changes? [Fixed (A-8).]
+10. Must a `paymentReference` be unique across all payments (e.g. a bank reference)? [No, it is scoped to one request.]
+11. Should an approved request whose fund later becomes over-committed be possible? [No; allocations are fixed (A-8), so it cannot happen.]
 
 ## 10. Requirement → implementation → test map
-Maintained in `README.md` (filled in after implementation).
+See `README.md` § Traceability.
 
 ## 11. Change log
 | Date | Change | Reason |
 |---|---|---|
 | v1.0 | Initial specification | – |
+| v1.1 | §4: SDK input validation disabled; the server validates arguments itself, after authentication and role checks | Found while reading the SDK 2.2.1 source (`McpAsyncServer`): its validator runs before the handler, which contradicts the §2 order of checks and the §4 error format |
+| v1.1 | §3: `payment` carries `nonprofit_id`; composite FKs also for staff references and payment→request | §3 said every row carries `nonprofit_id` but the payment entity did not; makes the database enforce tenancy for every link |
+| v1.1 | A-7: fixed-width millisecond timestamps | `Instant.toString()` drops `.000` on whole seconds, which breaks text ordering ("newest first") |
+| v1.1 | A-2 / §2: exact character rules (Cc + U+2028/2029), length in code points, blank note = absent, `query` ≤100, integer types for paging | v1.0 said only "no control characters"; implementation needed exact rules, and the tests pin them |
+| v1.1 | §2: checks performed inside the write transaction; payment-reference scope and concurrent same-reference retries defined; AC-17b added | v1.0 implied a duplicate pre-check and did not define concurrent retries with the same reference |
+| v1.1 | AC-19: `serve` refuses an uninitialised database | Makes "startup never seeds" (NFR-2) testable |
+| v1.1 | §10 filled in (in README) | Implementation complete |
